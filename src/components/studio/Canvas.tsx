@@ -1,5 +1,5 @@
 import { errorMessage } from "@/lib/error-message";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   Download,
@@ -22,6 +22,7 @@ import { useServerFn } from "@tanstack/react-start";
 import { getMyGenerationHistory } from "@/lib/admin.functions";
 import { getCachedHistoryFirstPage, setCachedHistoryFirstPage } from "@/lib/history-metadata-cache";
 import { getCachedPreview, loadHistoryPreview, type PreviewSize } from "@/lib/preview-cache";
+import { advanceGenerationProgress } from "@/lib/generation-progress";
 import type { GenProgress } from "./ControlPanel";
 
 const PAGE_SIZE = 20;
@@ -314,7 +315,11 @@ export function Canvas({
   const [loadingMore, setLoadingMore] = useState(false);
   const [historyError, setHistoryError] = useState<string | null>(null);
   const [hasMore, setHasMore] = useState(true);
-  const [resultImageReady, setResultImageReady] = useState(!generatedUrl);
+  const [resultImageOutcome, setResultImageOutcome] = useState<{
+    url: string;
+    status: "ready" | "failed";
+  } | null>(null);
+  const [revealedResultUrl, setRevealedResultUrl] = useState<string | null>(null);
   const fetchHistory = useServerFn(getMyGenerationHistory);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const historySentinelRef = useRef<HTMLDivElement | null>(null);
@@ -337,9 +342,6 @@ export function Canvas({
   useEffect(() => {
     userIdRef.current = userId;
   }, [userId]);
-  useEffect(() => {
-    setResultImageReady(!generatedUrl);
-  }, [generatedUrl]);
 
   useEffect(() => {
     inFlightRef.current = false;
@@ -359,6 +361,8 @@ export function Canvas({
     setLoadingMore(false);
     setLightbox(null);
     setHeroLightbox(false);
+    setResultImageOutcome(null);
+    setRevealedResultUrl(null);
   }, [userId]);
 
   useEffect(() => {
@@ -515,6 +519,22 @@ export function Canvas({
   const heroPrompt = currentPrompt ?? "";
   const heroModel = currentModel ?? "当前模型";
   const isLightboxOpen = !!lightbox || heroLightbox;
+  const resultIsReady =
+    !!generatedUrl &&
+    resultImageOutcome?.url === generatedUrl &&
+    resultImageOutcome.status === "ready";
+  const resultHasFailed =
+    !!generatedUrl &&
+    resultImageOutcome?.url === generatedUrl &&
+    resultImageOutcome.status === "failed";
+  const awaitingResultImage =
+    !!generatedUrl &&
+    generatedUrlSource === "result" &&
+    !resultHasFailed &&
+    revealedResultUrl !== generatedUrl;
+  const finishResultHandoff = useCallback(() => {
+    setRevealedResultUrl(generatedUrl ?? null);
+  }, [generatedUrl]);
 
   return (
     <main className="flex min-h-[70dvh] flex-col overflow-visible bg-background p-3 lg:h-full lg:min-h-0 lg:overflow-hidden">
@@ -522,9 +542,7 @@ export function Canvas({
       <div className="group relative min-h-[62dvh] overflow-hidden rounded-2xl border border-border bg-card lg:flex-1 lg:min-h-0">
         {generatedResults.length > 1 ? (
           <BatchResultCanvas results={generatedResults} />
-        ) : generating ? (
-          <QueueProgress progress={progress ?? null} />
-        ) : generatedUrl ? (
+        ) : generatedUrl && !generating ? (
           <>
             <div
               draggable={!!generatedImageDragToken}
@@ -542,32 +560,16 @@ export function Canvas({
               className="absolute inset-0"
             >
               <GeneratedPreviewImage
+                key={generatedUrl}
                 fallbackSrc={generatedUrl}
                 previewSize={1536}
                 alt="生成结果"
                 className="absolute inset-0"
                 showLoadingOverlay={generatedUrlSource !== "result"}
-                onReady={() => setResultImageReady(true)}
-                onFailed={() => setResultImageReady(true)}
+                onReady={() => setResultImageOutcome({ url: generatedUrl, status: "ready" })}
+                onFailed={() => setResultImageOutcome({ url: generatedUrl, status: "failed" })}
               />
             </div>
-            {!resultImageReady && generatedUrlSource === "result" && (
-              <div className="absolute inset-0 z-30">
-                <QueueProgress
-                  progress={
-                    progress ?? {
-                      stage: "rendering",
-                      attempt: 0,
-                      elapsedSec: 0,
-                      taskId: currentHistoryId ?? undefined,
-                      initialPos: 5,
-                      renderBudget: 8,
-                      message: "正在加载生成结果…",
-                    }
-                  }
-                />
-              </div>
-            )}
             <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/70 via-transparent to-black/30 opacity-0 transition-opacity group-hover:opacity-100" />
             <div className="absolute left-3 top-3 z-20 flex items-center gap-1.5 opacity-70 transition-opacity group-hover:opacity-100">
               <HeroAction label="查看大图" onClick={() => setHeroLightbox(true)}>
@@ -598,6 +600,16 @@ export function Canvas({
           </>
         ) : (
           <EmptyPlaceholder />
+        )}
+        {generatedResults.length <= 1 && (generating || awaitingResultImage) && (
+          <div className="absolute inset-0 z-30">
+            <QueueProgress
+              progress={progress ?? null}
+              imageLoading={!generating && awaitingResultImage && !resultIsReady}
+              complete={!generating && resultIsReady}
+              onComplete={finishResultHandoff}
+            />
+          </div>
         )}
       </div>
 
@@ -853,8 +865,26 @@ const TERMINAL_LINES_POOL = [
   "[done] artifact ready, finalizing handoff",
 ];
 
-function QueueProgress({ progress }: { progress: GenProgress | null }) {
-  const stage = progress?.stage ?? "submitting";
+const GENERATION_TIPS = [
+  "AI 正在创作中，请稍候",
+  "正在优化画面细节",
+  "正在渲染高清图像",
+  "正在处理光影与质感",
+  "正在润色构图与色彩",
+  "图片完成后将在这里显示",
+];
+
+function QueueProgress({
+  progress,
+  imageLoading = false,
+  complete = false,
+  onComplete,
+}: {
+  progress: GenProgress | null;
+  imageLoading?: boolean;
+  complete?: boolean;
+  onComplete?: () => void;
+}) {
   const elapsed = progress?.elapsedSec ?? 0;
 
   // initialPos / renderBudget 优先从 progress 中读取（已在 ControlPanel 持久化），
@@ -864,39 +894,46 @@ function QueueProgress({ progress }: { progress: GenProgress | null }) {
   const initialPos = progress?.initialPos ?? fallbackPos;
   const renderBudget = progress?.renderBudget ?? fallbackBudget;
 
-  // Polling updates arrive every few seconds; keep the display moving between them.
-  const [clockMs, setClockMs] = useState(() => Date.now());
-  const progressClockRef = useRef({
-    stage,
-    taskId: progress?.taskId ?? null,
-    elapsed,
-    at: Date.now(),
-  });
+  const inputStage = progress?.stage;
+  const taskId = progress?.taskId;
+  const [display, setDisplay] = useState(() =>
+    advanceGenerationProgress(
+      null,
+      { ...progress, initialPos, renderBudget, imageLoading, complete },
+      Date.now(),
+    ),
+  );
   useEffect(() => {
-    const id = window.setInterval(() => setClockMs(Date.now()), 250);
-    return () => window.clearInterval(id);
-  }, []);
-  useEffect(() => {
-    progressClockRef.current = {
-      stage,
-      taskId: progress?.taskId ?? null,
-      elapsed,
-      at: Date.now(),
+    const update = () => {
+      setDisplay((previous) =>
+        advanceGenerationProgress(
+          previous,
+          {
+            stage: inputStage,
+            taskId,
+            elapsedSec: elapsed,
+            initialPos,
+            renderBudget,
+            imageLoading,
+            complete,
+          },
+          Date.now(),
+        ),
+      );
     };
-  }, [stage, progress?.taskId, elapsed]);
-  const smoothElapsed = progress
-    ? Math.max(
-        elapsed,
-        progressClockRef.current.elapsed + (clockMs - progressClockRef.current.at) / 1000,
-      )
-    : 0;
-
-  const SEC_PER_TICK = 1.6; // 每 1.6 秒前进一位
-  const queuePos = useMemo(() => {
-    if (stage === "rendering") return 0;
-    const advanced = Math.floor(smoothElapsed / SEC_PER_TICK);
-    return Math.max(1, initialPos - advanced);
-  }, [stage, smoothElapsed, initialPos]);
+    update();
+    const id = window.setInterval(update, 250);
+    return () => window.clearInterval(id);
+  }, [inputStage, taskId, elapsed, initialPos, renderBudget, imageLoading, complete]);
+  useEffect(() => {
+    if (!complete || !onComplete) return;
+    const id = window.setTimeout(onComplete, 200);
+    return () => window.clearTimeout(id);
+  }, [complete, onComplete]);
+  const stage = inputStage ?? display.stage;
+  const queuePos = display.queuePos;
+  const isRendering = display.renderStartedAt !== null;
+  const pct = complete ? 100 : Math.min(99, Math.floor(display.percent));
 
   // 终端滚动日志：每 ~450ms 追加一行
   const [logs, setLogs] = useState<string[]>(() => [TERMINAL_LINES_POOL[0]]);
@@ -917,39 +954,6 @@ function QueueProgress({ progress }: { progress: GenProgress | null }) {
     logEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
   }, [logs]);
 
-  // 记录进入"渲染中"那一刻的已用秒，避免渲染百分比受排队时长影响
-
-  const renderStartRef = useRef<number | null>(null);
-  useEffect(() => {
-    if (stage === "rendering" && renderStartRef.current === null) {
-      renderStartRef.current = smoothElapsed;
-    }
-    if (stage !== "rendering") renderStartRef.current = null;
-  }, [stage, smoothElapsed]);
-
-  // 总进度百分比
-  let pct = 8;
-  if (stage === "submitting") pct = Math.min(25, 8 + smoothElapsed * 4);
-  else if (stage === "queued" || stage === "polling") {
-    const queueProgress = 1 - queuePos / initialPos; // 0 → 1
-    pct = Math.min(60, 15 + queueProgress * 45);
-  } else if (stage === "rendering") {
-    const rStart = renderStartRef.current ?? smoothElapsed;
-    const renderElapsed = Math.max(0, smoothElapsed - rStart);
-    // Reach a displayed 100% near the expected finish, then hand off immediately.
-    const rp = Math.min(1, renderElapsed / renderBudget);
-    pct = 60 + rp * 39.9;
-  }
-
-  // 友好提示文案（轮播，不显示具体耗时）
-  const FRIENDLY_TIPS = [
-    "AI 正在创作中，请稍候",
-    "正在优化画面细节",
-    "正在渲染高清图像",
-    "正在处理光影与质感",
-    "正在润色构图与色彩",
-    "即将完成，请保持页面打开",
-  ];
   const LONG_WAIT_TIP = "复杂画面生成需要一点时间，请保持页面打开";
   const [tipIdx, setTipIdx] = useState(0);
   useEffect(() => {
@@ -957,33 +961,51 @@ function QueueProgress({ progress }: { progress: GenProgress | null }) {
       () => {
         setTipIdx(
           (i) =>
-            (i + 1 + Math.floor(Math.random() * (FRIENDLY_TIPS.length - 1))) % FRIENDLY_TIPS.length,
+            (i + 1 + Math.floor(Math.random() * (GENERATION_TIPS.length - 1))) %
+            GENERATION_TIPS.length,
         );
       },
       3500 + Math.floor(Math.random() * 1500),
     );
     return () => clearInterval(id);
   }, []);
-  const currentTip = elapsed > 45 ? LONG_WAIT_TIP : FRIENDLY_TIPS[tipIdx];
+  const currentTip = complete
+    ? "图片已就绪"
+    : imageLoading
+      ? "图片已生成，正在加载原图"
+      : display.elapsedSec > 45
+        ? LONG_WAIT_TIP
+        : GENERATION_TIPS[tipIdx];
 
-  const stageLabel =
-    stage === "rendering"
-      ? "生成中"
+  const stageLabel = complete
+    ? "已完成"
+    : imageLoading
+      ? "加载原图"
       : stage === "polling"
         ? "网络重试"
-        : stage === "submitting"
-          ? "提交中"
-          : "排队中";
+        : isRendering
+          ? "生成中"
+          : stage === "submitting"
+            ? "提交中"
+            : "排队中";
 
   const steps: Array<{ key: GenProgress["stage"]; label: string }> = [
     { key: "submitting", label: "提交" },
     { key: "queued", label: "排队" },
     { key: "rendering", label: "渲染" },
   ];
-  const stageIndex = stage === "polling" ? 1 : steps.findIndex((s) => s.key === stage);
+  const stageIndex = complete
+    ? steps.length
+    : isRendering || imageLoading
+      ? 2
+      : stage === "polling"
+        ? 1
+        : steps.findIndex((s) => s.key === stage);
 
   return (
-    <div className="relative h-full w-full overflow-hidden bg-[#03110c]">
+    <div
+      className={`relative h-full w-full overflow-hidden bg-[#03110c] transition-opacity duration-200 ${complete ? "opacity-0" : "opacity-100"}`}
+    >
       {/* 背景：网格 + 径向光晕 + 扫描线 */}
       <div
         className="absolute inset-0 opacity-[0.35]"
@@ -1048,14 +1070,18 @@ function QueueProgress({ progress }: { progress: GenProgress | null }) {
             <span className="text-[11px] font-semibold tracking-wide text-primary">
               {stageLabel}
             </span>
-            <Loader2 className="h-3 w-3 animate-spin text-primary" />
+            {complete ? (
+              <CheckCircle2 className="h-3 w-3 text-primary" />
+            ) : (
+              <Loader2 className="h-3 w-3 animate-spin text-primary" />
+            )}
           </div>
 
           {/* 主信息：排队位次 / 生成百分比 */}
-          {stage === "rendering" ? (
+          {isRendering || imageLoading || complete ? (
             <div className="text-center">
               <div className="font-display text-3xl font-semibold tracking-tight text-foreground">
-                {Math.round(pct)}%
+                {pct}%
               </div>
               <div className="mt-1 text-xs font-light text-muted-foreground transition-opacity duration-500">
                 {currentTip}
@@ -1073,7 +1099,14 @@ function QueueProgress({ progress }: { progress: GenProgress | null }) {
           )}
 
           {/* 进度条 */}
-          <div className="h-2 w-full max-w-md overflow-hidden rounded-full bg-white/5">
+          <div
+            role="progressbar"
+            aria-label="图片生成进度"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={pct}
+            className="h-2 w-full max-w-md overflow-hidden rounded-full bg-white/5"
+          >
             <div
               className="h-full rounded-full bg-gradient-aurora shadow-glow transition-all duration-700 ease-out"
               style={{ width: `${pct}%` }}
@@ -1107,8 +1140,8 @@ function QueueProgress({ progress }: { progress: GenProgress | null }) {
 
           {/* Meta line（不显示具体耗时，仅保留任务编号供排查） */}
           <div className="flex items-center gap-3 font-mono text-[10px] text-muted-foreground">
-            {progress?.taskId ? (
-              <span>任务 {progress.taskId.slice(0, 8)}…</span>
+            {display.taskId ? (
+              <span>任务 {display.taskId.slice(0, 8)}…</span>
             ) : (
               <span>正在与生成节点通信…</span>
             )}
