@@ -151,23 +151,30 @@ function BatchResultCanvas({ results }: { results: GeneratedImageResult[] }) {
             key={result.index}
             className="group relative min-h-0 overflow-hidden rounded-xl border border-border/70 bg-black/30"
           >
-            {result.status === "done" && result.imageUrl ? (
-              <>
-                <img
-                  src={result.imageUrl}
-                  alt={`第 ${result.index + 1} 张生成结果`}
-                  className="h-full w-full object-contain"
-                />
-                <button
-                  type="button"
-                  onClick={() =>
-                    downloadImage(result.imageUrl!, `shuntu-batch-${result.index + 1}.png`)
-                  }
-                  className="absolute bottom-2 right-2 rounded-lg bg-black/70 px-2.5 py-1.5 text-[10px] text-white opacity-0 transition-opacity group-hover:opacity-100"
-                >
-                  下载原图
-                </button>
-              </>
+            {result.status === "done" ? (
+              result.imageUrl ? (
+                <>
+                  <img
+                    src={result.imageUrl}
+                    alt={`第 ${result.index + 1} 张生成结果`}
+                    className="h-full w-full object-contain"
+                  />
+                  <button
+                    type="button"
+                    onClick={() =>
+                      downloadImage(result.imageUrl!, `shuntu-batch-${result.index + 1}.png`)
+                    }
+                    className="absolute bottom-2 right-2 rounded-lg bg-black/70 px-2.5 py-1.5 text-[10px] text-white opacity-0 transition-opacity group-hover:opacity-100"
+                  >
+                    下载原图
+                  </button>
+                </>
+              ) : (
+                <div className="flex h-full flex-col items-center justify-center gap-2 text-xs text-muted-foreground">
+                  <CheckCircle2 className="h-5 w-5 text-primary" />第 {result.index + 1}{" "}
+                  张已完成，结果链接暂不可用
+                </div>
+              )
             ) : result.status === "failed" ? (
               <div className="flex h-full flex-col items-center justify-center gap-2 text-xs text-destructive/90">
                 <XCircle className="h-5 w-5" />第 {result.index + 1} 张生成失败

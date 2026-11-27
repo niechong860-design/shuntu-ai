@@ -415,6 +415,18 @@ export function Studio() {
                   ),
                 ),
               );
+              setGeneratedResults((results) =>
+                results.map((result) =>
+                  result.taskId === task.taskId
+                    ? {
+                        ...result,
+                        status: "done" as const,
+                        imageUrl: task.resultImageUrl ?? result.imageUrl ?? null,
+                        historyId: task.historyId ?? null,
+                      }
+                    : result,
+                ),
+              );
               if (task.resultImageUrl) {
                 setGeneratedUrl(task.resultImageUrl);
                 setCurrentHistoryId(task.historyId ?? null);
@@ -435,6 +447,11 @@ export function Studio() {
               return;
             }
             if (task.status === "failed" || task.status === "succeeded") {
+              setGeneratedResults((results) =>
+                results.map((result) =>
+                  result.taskId === task.taskId ? { ...result, status: "failed" as const } : result,
+                ),
+              );
               setProgress(null);
               setAdminTasks((tasks) =>
                 tasks.map((item) =>
@@ -778,19 +795,19 @@ export function Studio() {
         ),
       );
       if (finalized) {
+        setGeneratedResults((results) =>
+          results.map((result) =>
+            result.taskId === task.taskId
+              ? {
+                  ...result,
+                  status: "done" as const,
+                  imageUrl: task.resultImageUrl ?? result.imageUrl ?? null,
+                  historyId: task.historyId ?? null,
+                }
+              : result,
+          ),
+        );
         if (task.resultImageUrl) {
-          setGeneratedResults((results) =>
-            results.map((result) =>
-              result.taskId === task.taskId
-                ? {
-                    ...result,
-                    status: "done" as const,
-                    imageUrl: task.resultImageUrl,
-                    historyId: task.historyId ?? null,
-                  }
-                : result,
-            ),
-          );
           setGeneratedUrl(task.resultImageUrl);
           setCurrentHistoryId(task.historyId ?? null);
           setGeneratedUrlSource("result");
