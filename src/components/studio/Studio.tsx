@@ -514,7 +514,11 @@ export function Studio() {
       const runtime = taskRuntimeRef.current;
       if (runtime.userId !== userId) return;
       for (const task of runtime.tasks) {
-        if (task.status === "submitting" || task.status === "generating") {
+        if (
+          task.status === "submitting" ||
+          task.status === "generating" ||
+          task.status === "unconfirmed"
+        ) {
           void runtime.check(task.id);
         }
       }
