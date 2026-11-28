@@ -15,6 +15,14 @@ import {
   startGenerationTask,
 } from "@/lib/admin.functions";
 import { getCachedHistoryFirstPage, setCachedHistoryFirstPage } from "@/lib/history-metadata-cache";
+import {
+  GENERATION_CONFIRMATION_TIMEOUT_MS,
+  GENERATION_UNCONFIRMED_MESSAGE,
+  generationTaskDisplayStatus,
+  isGenerationConfirmationOverdue,
+  waitForGenerationStatus,
+  type GenerationTaskResult,
+} from "@/lib/generation-task-status";
 import { toast } from "sonner";
 
 const AnnouncementCenter = lazy(() =>
@@ -154,7 +162,14 @@ export function Studio() {
   const [reusePrefill, setReusePrefill] = useState<RetryPrefill | null>(null);
   const [currentReuseSource, setCurrentReuseSource] = useState<ReuseSource | null>(null);
   const [referenceResetToken, setReferenceResetToken] = useState(0);
+  const [checkingTaskIds, setCheckingTaskIds] = useState<string[]>([]);
   const pollingTaskIdsRef = useRef<Set<string>>(new Set());
+  const pollFailuresRef = useRef<Map<string, number>>(new Map());
+  const taskRuntimeRef = useRef({
+    tasks: adminTasks,
+    userId: session?.user?.id,
+    check: async (_taskId: string) => false,
+  });
 
   // History is non-critical: fetch only metadata once the authenticated UI is idle.
   useEffect(() => {
@@ -199,18 +214,23 @@ export function Studio() {
   }, [fetchHistory, loading, session?.user.id]);
   const adminActiveTaskCount = adminTasks.filter(
     (task) =>
-      task.status === "waiting" || task.status === "submitting" || task.status === "generating",
+      task.status === "waiting" ||
+      task.status === "submitting" ||
+      task.status === "generating" ||
+      task.status === "unconfirmed",
   ).length;
+  const unconfirmedTask = adminTasks.find((task) => task.status === "unconfirmed");
   const adminBatchHasContext = generating || adminActiveTaskCount > 0 || adminPreparingNextTask;
   const effectiveCurrentBatchTaskCount = adminBatchHasContext
     ? adminTasks.length + (adminPrimaryTaskInBatch ? 1 : 0)
     : 0;
   const canPrepareNextAdminTask =
     !!session &&
+    !unconfirmedTask &&
     !adminPreparingNextTask &&
     effectiveCurrentBatchTaskCount < 4 &&
     (generating || adminActiveTaskCount > 0);
-  const activeQueueTask = getActiveQueueTask(adminTasks);
+  const activeQueueTask = unconfirmedTask ? null : getActiveQueueTask(adminTasks);
   const hasVisibleResult = !!generatedUrl && generatedUrlSource === "result";
   const shouldShowQueueLoadingOnCanvas = !!activeQueueTask && !hasVisibleResult;
   const queueProgress = activeQueueTask ? getQueueProgress(activeQueueTask) : null;
@@ -264,6 +284,7 @@ export function Studio() {
       return deductionStatus === "charged" && !!deductionId ? "done" : "failed";
     if (status === "failed") return "failed";
     if (status === "canceled") return "failed";
+    if (status === "unconfirmed") return "unconfirmed";
     return "waiting";
   };
 
@@ -283,6 +304,8 @@ export function Studio() {
     setRetryingTaskIds([]);
     setRetryPrefill(null);
     setReusePrefill(null);
+    setCheckingTaskIds([]);
+    pollFailuresRef.current.clear();
     setCurrentReuseSource(null);
     setReferenceResetToken(0);
     pollingTaskIdsRef.current.clear();
@@ -328,6 +351,7 @@ export function Studio() {
               status: string;
               inputParams?: Record<string, unknown> | null;
               resultImageUrl?: string | null;
+              startedAt?: string | null;
               deductionStatus?: string | null;
               deductionId?: string | null;
               errorMessage?: string | null;
@@ -342,6 +366,7 @@ export function Studio() {
                 modelName: task.modelId,
                 inputParams: task.inputParams ?? {},
                 resultImageUrl: task.resultImageUrl ?? null,
+                startedAt: task.startedAt ?? undefined,
                 errorMessage: task.errorMessage ?? null,
               };
             },
@@ -373,115 +398,122 @@ export function Studio() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session?.user?.id]);
 
-  useEffect(() => {
-    if (!session) return;
-    const runningTaskIds = adminTasks
-      .filter((task) => task.status === "generating")
-      .map((task) => task.id);
-    if (runningTaskIds.length === 0) return;
-
-    let cancelled = false;
-    const timer = window.setInterval(() => {
-      for (const taskId of runningTaskIds) {
-        if (pollingTaskIdsRef.current.has(taskId)) continue;
-        pollingTaskIdsRef.current.add(taskId);
-        pollTask({ data: { taskId } })
-          .then((taskResult) => {
-            if (cancelled) return;
-            const task = taskResult as {
-              taskId: string;
-              status: string;
-              resultImageUrl?: string | null;
-              deductionStatus?: string | null;
-              historyId?: string | null;
-              errorMessage?: string | null;
-            };
-            if (
-              task.status === "succeeded" &&
-              task.deductionStatus === "charged" &&
-              !!task.historyId
-            ) {
-              const matchedTask = adminTasks.find((item) => item.id === task.taskId);
-              setAdminTasks((tasks) =>
-                trimPanelTasks(
-                  tasks.map((item) =>
-                    item.id === task.taskId
-                      ? {
-                          ...item,
-                          status: "done" as const,
-                          resultImageUrl: task.resultImageUrl ?? item.resultImageUrl ?? null,
-                        }
-                      : item,
-                  ),
-                ),
-              );
-              setGeneratedResults((results) =>
-                results.map((result) =>
-                  result.taskId === task.taskId
-                    ? {
-                        ...result,
-                        status: "done" as const,
-                        imageUrl: task.resultImageUrl ?? result.imageUrl ?? null,
-                        historyId: task.historyId ?? null,
-                      }
-                    : result,
-                ),
-              );
-              if (task.resultImageUrl) {
-                setGeneratedUrl(task.resultImageUrl);
-                setCurrentHistoryId(task.historyId ?? null);
-                setGeneratedUrlSource("result");
-                const prompt = matchedTask?.prompt ?? matchedTask?.title ?? "";
-                const modelName = matchedTask?.modelName ?? "";
-                setCurrentPrompt(prompt);
-                setCurrentModel(modelName);
-                setCurrentReuseSource({
-                  prompt,
-                  modelKey: matchedTask?.modelKey,
-                  inputParams: matchedTask?.inputParams,
-                });
-                setProgress(null);
-                rememberLatestResult(task.resultImageUrl, prompt, modelName);
+  const applyTaskResult = (task: GenerationTaskResult) => {
+    const nextStatus = generationTaskDisplayStatus(task);
+    if (!nextStatus) return;
+    const matchedTask = taskRuntimeRef.current.tasks.find((item) => item.id === task.taskId);
+    if (!matchedTask) return;
+    if (matchedTask.status === "done" && nextStatus !== "done") return;
+    if (
+      nextStatus === "generating" &&
+      (matchedTask.status === "failed" || matchedTask.status === "unconfirmed")
+    )
+      return;
+    setAdminTasks((tasks) =>
+      trimPanelTasks(
+        tasks.map((item) =>
+          item.id === task.taskId && !(item.status === "done" && nextStatus !== "done")
+            ? {
+                ...item,
+                status: nextStatus,
+                resultImageUrl: task.resultImageUrl ?? item.resultImageUrl ?? null,
+                errorMessage:
+                  nextStatus === "unconfirmed"
+                    ? GENERATION_UNCONFIRMED_MESSAGE
+                    : (task.errorMessage ?? null),
               }
-              void refreshProfile();
-              return;
+            : item,
+        ),
+      ),
+    );
+    if (nextStatus === "generating") return;
+    setGeneratedResults((results) =>
+      results.map((result) =>
+        result.taskId === task.taskId && !(result.status === "done" && nextStatus !== "done")
+          ? {
+              ...result,
+              status: nextStatus,
+              imageUrl: task.resultImageUrl ?? result.imageUrl ?? null,
+              historyId: task.historyId ?? null,
             }
-            if (task.status === "failed" || task.status === "succeeded") {
-              setGeneratedResults((results) =>
-                results.map((result) =>
-                  result.taskId === task.taskId ? { ...result, status: "failed" as const } : result,
-                ),
-              );
-              setProgress(null);
-              setAdminTasks((tasks) =>
-                tasks.map((item) =>
-                  item.id === task.taskId
-                    ? {
-                        ...item,
-                        status: "failed" as const,
-                        errorMessage: task.errorMessage ?? "任务生成失败",
-                      }
-                    : item,
-                ),
-              );
-              setProgress(null);
-            }
-          })
-          .catch((error) => {
-            console.warn("[generation-tasks] poll failed", error);
-          })
-          .finally(() => {
-            pollingTaskIdsRef.current.delete(taskId);
-          });
-      }
-    }, 4000);
+          : result,
+      ),
+    );
+    setProgress(null);
+    setStartingTaskIds((ids) => ids.filter((id) => id !== task.taskId));
+    if (nextStatus === "done" && task.resultImageUrl) {
+      setGeneratedUrl(task.resultImageUrl);
+      setCurrentHistoryId(task.historyId ?? null);
+      setGeneratedUrlSource("result");
+      const prompt = matchedTask.prompt ?? matchedTask.title ?? "";
+      const modelName = matchedTask.modelName ?? "";
+      setCurrentPrompt(prompt);
+      setCurrentModel(modelName);
+      setCurrentReuseSource({
+        prompt,
+        modelKey: matchedTask.modelKey,
+        inputParams: matchedTask.inputParams,
+      });
+      rememberLatestResult(task.resultImageUrl, prompt, modelName);
+      void refreshProfile().catch(() => {});
+    }
+  };
 
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
+  const checkTaskResult = async (taskId: string) => {
+    if (!session || pollingTaskIdsRef.current.has(taskId)) return false;
+    const userId = session.user.id;
+    pollingTaskIdsRef.current.add(taskId);
+    setCheckingTaskIds((ids) => [...ids, taskId]);
+    try {
+      const result = (await waitForGenerationStatus(
+        pollTask({ data: { taskId } }),
+      )) as GenerationTaskResult;
+      if (taskRuntimeRef.current.userId !== userId) return false;
+      pollFailuresRef.current.delete(taskId);
+      const currentTask = taskRuntimeRef.current.tasks.find((task) => task.id === taskId);
+      if (result.status === "running" && isGenerationConfirmationOverdue(currentTask?.startedAt)) {
+        applyTaskResult({ taskId, status: "unconfirmed" });
+      } else {
+        applyTaskResult(result);
+      }
+      return ["done", "failed"].includes(generationTaskDisplayStatus(result) ?? "");
+    } catch {
+      if (taskRuntimeRef.current.userId !== userId) return false;
+      const failures = (pollFailuresRef.current.get(taskId) ?? 0) + 1;
+      pollFailuresRef.current.set(taskId, failures);
+      const currentTask = taskRuntimeRef.current.tasks.find((task) => task.id === taskId);
+      if (failures >= 3 || currentTask?.status === "unconfirmed") {
+        applyTaskResult({ taskId, status: "unconfirmed" });
+      }
+      return false;
+    } finally {
+      pollingTaskIdsRef.current.delete(taskId);
+      if (taskRuntimeRef.current.userId === userId)
+        setCheckingTaskIds((ids) => ids.filter((id) => id !== taskId));
+    }
+  };
+
+  taskRuntimeRef.current = {
+    tasks: adminTasks,
+    userId: session?.user?.id,
+    check: checkTaskResult,
+  };
+
+  useEffect(() => {
+    const userId = session?.user?.id;
+    if (!userId) return;
+    const pollActiveTasks = () => {
+      const runtime = taskRuntimeRef.current;
+      if (runtime.userId !== userId) return;
+      for (const task of runtime.tasks) {
+        if (task.status === "submitting" || task.status === "generating") {
+          void runtime.check(task.id);
+        }
+      }
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [session?.user?.id, adminTasks]);
+    const timer = window.setInterval(pollActiveTasks, 4000);
+    return () => window.clearInterval(timer);
+  }, [session?.user?.id]);
 
   const handleGenerateStart = (info: {
     prompt: string;
@@ -587,6 +619,7 @@ export function Studio() {
     count?: number;
   }) => {
     if (!session) return false;
+    if (unconfirmedTask) throw new Error("请先查询待确认任务的结果，暂勿重复生成。");
     const requestedCount = Math.max(1, Math.min(4, Math.floor(input.count ?? 1)));
     const remainingSlots = 4 - effectiveCurrentBatchTaskCount;
     if (remainingSlots <= 0) {
@@ -742,7 +775,7 @@ export function Studio() {
     setAdminTasks((tasks) =>
       tasks.map((item) =>
         item.id === taskId && item.status === "waiting"
-          ? { ...item, status: "submitting" as const }
+          ? { ...item, status: "submitting" as const, startedAt: new Date().toISOString() }
           : item,
       ),
     );
@@ -751,105 +784,22 @@ export function Studio() {
       prepareCanvasForNewTask(submittingTask, { clearCurrentResult: false });
     }
     try {
-      const task = (await startTask({ data: { taskId } })) as {
-        taskId: string;
-        status: string;
-        resultImageUrl?: string | null;
-        errorMessage?: string | null;
-        deductionStatus?: string | null;
-        historyId?: string | null;
-      };
-      const matchedTask = adminTasks.find((item) => item.id === task.taskId);
-      const finalized =
-        task.status === "succeeded" && task.deductionStatus === "charged" && !!task.historyId;
-      const nextStatus = finalized
-        ? "done"
-        : task.status === "failed" || task.status === "succeeded"
-          ? "failed"
-          : "generating";
-      setAdminTasks((tasks) =>
-        trimPanelTasks(
-          finalized
-            ? tasks.map((item) =>
-                item.id === task.taskId
-                  ? {
-                      ...item,
-                      status: "done" as const,
-                      resultImageUrl: task.resultImageUrl ?? item.resultImageUrl ?? null,
-                    }
-                  : item,
-              )
-            : tasks.map((item) =>
-                item.id === task.taskId
-                  ? {
-                      ...item,
-                      status: nextStatus as FloatingTask["status"],
-                      resultImageUrl: task.resultImageUrl ?? item.resultImageUrl ?? null,
-                      errorMessage:
-                        nextStatus === "failed"
-                          ? (task.errorMessage ?? "任务生成失败")
-                          : item.errorMessage,
-                    }
-                  : item,
-              ),
-        ),
-      );
-      if (finalized) {
-        setGeneratedResults((results) =>
-          results.map((result) =>
-            result.taskId === task.taskId
-              ? {
-                  ...result,
-                  status: "done" as const,
-                  imageUrl: task.resultImageUrl ?? result.imageUrl ?? null,
-                  historyId: task.historyId ?? null,
-                }
-              : result,
-          ),
-        );
-        if (task.resultImageUrl) {
-          setGeneratedUrl(task.resultImageUrl);
-          setCurrentHistoryId(task.historyId ?? null);
-          setGeneratedUrlSource("result");
-          const prompt = matchedTask?.prompt ?? matchedTask?.title ?? "";
-          const modelName = matchedTask?.modelName ?? "";
-          setCurrentPrompt(prompt);
-          setCurrentModel(modelName);
-          setCurrentReuseSource({
-            prompt,
-            modelKey: matchedTask?.modelKey,
-            inputParams: matchedTask?.inputParams,
-          });
-          setProgress(null);
-          rememberLatestResult(task.resultImageUrl, prompt, modelName);
-        }
-        await refreshProfile();
+      const userId = session.user.id;
+      const task = (await waitForGenerationStatus(
+        startTask({ data: { taskId } }),
+        GENERATION_CONFIRMATION_TIMEOUT_MS,
+      )) as GenerationTaskResult;
+      if (taskRuntimeRef.current.userId !== userId) return;
+      applyTaskResult(task);
+      const nextStatus = generationTaskDisplayStatus(task);
+      if (nextStatus === "done") {
         toast.success("任务已完成");
-      } else if (task.status === "failed" || task.status === "succeeded") {
-        setGeneratedResults((results) =>
-          results.map((result) =>
-            result.taskId === task.taskId ? { ...result, status: "failed" as const } : result,
-          ),
-        );
-        setProgress(null);
+      } else if (nextStatus === "failed") {
         toast.error(task.errorMessage ?? "任务生成失败");
-      } else {
-        toast.success("任务已进入生成中");
       }
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "任务启动失败";
-      setAdminTasks((tasks) =>
-        tasks.map((item) =>
-          item.id === taskId ? { ...item, status: "failed" as const, errorMessage: message } : item,
-        ),
-      );
-      setGeneratedResults((results) =>
-        results.map((result) =>
-          result.taskId === taskId ? { ...result, status: "failed" as const } : result,
-        ),
-      );
-      setProgress(null);
-      toast.error(message);
+    } catch {
+      // A lost submission response does not prove that the paid operation failed.
+      if (!(await checkTaskResult(taskId))) applyTaskResult({ taskId, status: "unconfirmed" });
     } finally {
       setStartingTaskIds((ids) => ids.filter((id) => id !== taskId));
     }
@@ -858,6 +808,7 @@ export function Studio() {
   useEffect(() => {
     if (!session) return;
     if (generating) return;
+    if (adminTasks.some((task) => task.status === "unconfirmed")) return;
     const runningOrStartingIds = new Set(startingTaskIds);
     for (const task of adminTasks) {
       if (task.status === "submitting" || task.status === "generating") {
@@ -938,6 +889,16 @@ export function Studio() {
             heroIndex={0}
             generatedUrl={generatedUrl}
             generatedResults={generatedResults}
+            generationIssue={
+              unconfirmedTask
+                ? {
+                    taskId: unconfirmedTask.id,
+                    message: GENERATION_UNCONFIRMED_MESSAGE,
+                    checking: checkingTaskIds.includes(unconfirmedTask.id),
+                  }
+                : undefined
+            }
+            onCheckTask={(taskId) => void checkTaskResult(taskId)}
             generatedUrlSource={generatedUrlSource}
             generatedImageDragToken={generatedImageDragToken}
             currentHistoryId={currentHistoryId}
@@ -973,6 +934,8 @@ export function Studio() {
             cancelingTaskIds={cancelingTaskIds}
             onRetryTask={handleRetryFailedTask}
             retryingTaskIds={retryingTaskIds}
+            onCheckTask={(taskId) => void checkTaskResult(taskId)}
+            checkingTaskIds={checkingTaskIds}
             onEditTask={handleEditFailedTask}
             currentTaskCount={effectiveCurrentBatchTaskCount}
           />

@@ -1,7 +1,13 @@
 import { useState } from "react";
 import { CheckCircle2, CircleDashed, Clock3, ListChecks, Loader2, XCircle } from "lucide-react";
 
-export type TaskStatus = "waiting" | "submitting" | "generating" | "done" | "failed";
+export type TaskStatus =
+  | "waiting"
+  | "submitting"
+  | "generating"
+  | "done"
+  | "failed"
+  | "unconfirmed";
 
 export type FloatingTask = {
   id: string;
@@ -13,6 +19,7 @@ export type FloatingTask = {
   inputParams?: Record<string, unknown>;
   errorMessage?: string | null;
   resultImageUrl?: string | null;
+  startedAt?: string;
 };
 
 const GPT_IMAGE_2_BACKUP_MODEL_KEY = "gpt_image_2_backup";
@@ -23,6 +30,7 @@ const STATUS_META: Record<TaskStatus, { label: string; icon: typeof Clock3; clas
   generating: { label: "生成中", icon: Loader2, className: "text-primary" },
   done: { label: "完成", icon: CheckCircle2, className: "text-emerald-300" },
   failed: { label: "失败", icon: XCircle, className: "text-destructive" },
+  unconfirmed: { label: "结果待确认", icon: Clock3, className: "text-amber-300" },
 };
 
 function formatTaskErrorMessage(message?: string | null): string {
@@ -72,6 +80,8 @@ export function TaskFloatingPanel({
   onRetryTask,
   retryingTaskIds = [],
   onEditTask,
+  onCheckTask,
+  checkingTaskIds = [],
   currentTaskCount,
 }: {
   tasks: FloatingTask[];
@@ -83,6 +93,8 @@ export function TaskFloatingPanel({
   onRetryTask?: (taskId: string) => void | Promise<void>;
   retryingTaskIds?: string[];
   onEditTask?: (taskId: string) => void;
+  onCheckTask?: (taskId: string) => void;
+  checkingTaskIds?: string[];
   currentTaskCount?: number;
 }) {
   const [open, setOpen] = useState(false);
@@ -201,6 +213,23 @@ export function TaskFloatingPanel({
                         </div>
                       </div>
                     )}
+                    {task.status === "unconfirmed" && (
+                      <div className="mt-2 space-y-2">
+                        <p className="text-[10px] leading-relaxed text-amber-200">
+                          结果尚未确认，请查询结果或查看历史记录，暂勿重复生成。
+                        </p>
+                        {onCheckTask && (
+                          <button
+                            type="button"
+                            disabled={checkingTaskIds.includes(task.id)}
+                            onClick={() => onCheckTask(task.id)}
+                            className="rounded-md border border-primary/35 px-2 py-1 text-[10px] text-primary disabled:opacity-60"
+                          >
+                            {checkingTaskIds.includes(task.id) ? "查询中…" : "查询结果"}
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -209,7 +238,7 @@ export function TaskFloatingPanel({
 
           <div className="mt-3">
             <div className="mb-1.5 text-[10px] font-medium text-muted-foreground">状态说明</div>
-            <div className="grid grid-cols-5 gap-1">
+            <div className="grid grid-cols-3 gap-1">
               {(Object.keys(STATUS_META) as TaskStatus[]).map((status) => {
                 const meta = STATUS_META[status];
                 const Icon = meta.icon;

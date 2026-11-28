@@ -131,7 +131,13 @@ function normalizeHistoryImageKey(item: HistoryItem) {
   }
 }
 
-function BatchResultCanvas({ results }: { results: GeneratedImageResult[] }) {
+function BatchResultCanvas({
+  results,
+  onCheckTask,
+}: {
+  results: GeneratedImageResult[];
+  onCheckTask?: (taskId: string) => void;
+}) {
   const completed = results.filter((result) => result.status === "done").length;
   return (
     <div className="flex h-full w-full flex-col gap-3 bg-card/80 p-4">
@@ -176,6 +182,16 @@ function BatchResultCanvas({ results }: { results: GeneratedImageResult[] }) {
                   张已完成，结果链接暂不可用
                 </div>
               )
+            ) : result.status === "unconfirmed" ? (
+              <div className="flex h-full flex-col items-center justify-center gap-2 px-4 text-center text-xs text-amber-200">
+                <Clock className="h-5 w-5" />第 {result.index + 1} 张结果待确认
+                <span>暂勿重复生成</span>
+                {result.taskId && onCheckTask && (
+                  <button type="button" onClick={() => onCheckTask(result.taskId!)}>
+                    查询结果
+                  </button>
+                )}
+              </div>
             ) : result.status === "failed" ? (
               <div className="flex h-full flex-col items-center justify-center gap-2 text-xs text-destructive/90">
                 <XCircle className="h-5 w-5" />第 {result.index + 1} 张生成失败
@@ -211,6 +227,8 @@ type Props = {
   heroIndex?: number;
   generatedUrl?: string | null;
   generatedResults?: GeneratedImageResult[];
+  generationIssue?: { taskId: string; message: string; checking: boolean };
+  onCheckTask?: (taskId: string) => void;
   generatedImageDragToken?: string | null;
   currentHistoryId?: string | null;
   generatedUrlSource?: "result" | "history" | null;
@@ -232,7 +250,7 @@ type Props = {
 export type GeneratedImageResult = {
   index: number;
   taskId?: string;
-  status: "pending" | "done" | "failed";
+  status: "pending" | "done" | "failed" | "unconfirmed";
   imageUrl?: string | null;
   historyId?: string | null;
 };
@@ -293,6 +311,8 @@ export function Canvas({
   generating,
   generatedUrl,
   generatedResults = [],
+  generationIssue,
+  onCheckTask,
   generatedImageDragToken,
   currentHistoryId,
   generatedUrlSource,
@@ -541,7 +561,7 @@ export function Canvas({
       {/* Main canvas — pure, full height */}
       <div className="group relative min-h-[62dvh] overflow-hidden rounded-2xl border border-border bg-card lg:flex-1 lg:min-h-0">
         {generatedResults.length > 1 ? (
-          <BatchResultCanvas results={generatedResults} />
+          <BatchResultCanvas results={generatedResults} onCheckTask={onCheckTask} />
         ) : generatedUrl && !generating ? (
           <>
             <div
@@ -598,6 +618,34 @@ export function Canvas({
               </div>
             )}
           </>
+        ) : generationIssue ? (
+          <div className="flex h-full min-h-[62dvh] flex-col items-center justify-center gap-4 px-8 text-center">
+            <Clock className="h-9 w-9 text-amber-300" />
+            <h2 className="text-lg font-semibold">生成结果待确认</h2>
+            <p className="max-w-md text-sm leading-relaxed text-muted-foreground">
+              {generationIssue.message}
+            </p>
+            <div className="flex gap-3">
+              <button
+                type="button"
+                disabled={generationIssue.checking}
+                onClick={() => onCheckTask?.(generationIssue.taskId)}
+                className="rounded-lg bg-primary px-4 py-2 text-sm text-primary-foreground disabled:opacity-60"
+              >
+                {generationIssue.checking ? "查询中…" : "查询结果"}
+              </button>
+              <button
+                type="button"
+                onClick={() => onHistoryOpenChange(true)}
+                className="rounded-lg border border-border px-4 py-2 text-sm"
+              >
+                查看历史记录
+              </button>
+            </div>
+            <span className="font-mono text-xs text-muted-foreground">
+              任务 {generationIssue.taskId.slice(0, 8)}
+            </span>
+          </div>
         ) : (
           <EmptyPlaceholder />
         )}

@@ -36,6 +36,11 @@ import {
   validateGptImageProProviderPayload,
 } from "@/lib/gpt-image-pro-provider-contract";
 import { archiveGeneratedImageToR2 } from "@/lib/r2-image-archive";
+import {
+  GENERATION_UNCONFIRMED_MESSAGE,
+  isGenerationConfirmationOverdue,
+  isGenerationSubmissionUnconfirmed,
+} from "@/lib/generation-task-status";
 import type {
   AdminConfigDatabase,
   BusinessDatabase,
@@ -726,7 +731,12 @@ export const getMyGenerationTasks = createServerFn({ method: "POST" })
         id: r.id as string,
         requestId: r.request_id as string,
         userId: r.user_id as string,
-        status: r.status as "queued" | "running" | "succeeded" | "failed",
+        status:
+          r.status === "running" &&
+          !asRecord(r.result_payload).providerTaskId &&
+          isGenerationConfirmationOverdue(r.started_at)
+            ? ("unconfirmed" as const)
+            : (r.status as "queued" | "running" | "succeeded" | "failed"),
         modelId: r.model_id as string,
         prompt: (r.prompt ?? null) as string | null,
         inputParams: asRecord(r.input_params),
@@ -876,6 +886,25 @@ async function finalizeUserGenerationTaskOnce(
   };
 }
 
+async function readCompletedGenerationTask(db: BusinessDatabase, userId: string, taskId: string) {
+  const task = await db.getUserGenerationTask({ taskId, userId });
+  if (
+    task?.status !== "succeeded" ||
+    task.deduction_status !== "charged" ||
+    !task.deduction_id ||
+    !task.result_image_url
+  )
+    return null;
+  return {
+    taskId,
+    status: "succeeded" as const,
+    resultImageUrl: task.result_image_url,
+    deductionStatus: task.deduction_status,
+    historyId: task.deduction_id,
+    errorMessage: null,
+  };
+}
+
 async function archiveSuccessfulImageUrl(
   imageUrl: string,
   meta: {
@@ -979,6 +1008,8 @@ export const startGenerationTask = createServerFn({ method: "POST" })
             ...finalizeResult,
           };
         } catch (e) {
+          const completed = await readCompletedGenerationTask(db, userId, task.id);
+          if (completed) return completed;
           const message = safeGenerationFailure(e, "IMAGE_FINALIZATION_FAILED");
           await db.updateGenerationTaskLifecycle({
             taskId: task.id,
@@ -1017,6 +1048,25 @@ export const startGenerationTask = createServerFn({ method: "POST" })
         resultPayload: result.resultPayload,
       };
     } catch (e) {
+      const completed = await readCompletedGenerationTask(db, userId, task.id);
+      if (completed) return completed;
+      if (isGenerationSubmissionUnconfirmed(e)) {
+        // A timeout or lost connection cannot establish that the provider did not
+        // execute the paid request. Keep the task reserved for confirmation.
+        await db.updateGenerationTaskLifecycle({
+          taskId: task.id,
+          userId,
+          errorCode: "PROVIDER_RESULT_UNCONFIRMED",
+          errorMessage: GENERATION_UNCONFIRMED_MESSAGE,
+          now: new Date().toISOString(),
+        });
+        return {
+          taskId: task.id as string,
+          status: "unconfirmed" as const,
+          resultImageUrl: null as string | null,
+          errorMessage: GENERATION_UNCONFIRMED_MESSAGE,
+        };
+      }
       const message = safeGenerationFailure(e, "MODEL_SUBMISSION_FAILED");
       const failedAt = new Date().toISOString();
       await db.updateGenerationTaskLifecycle({
@@ -1111,11 +1161,12 @@ export const pollGenerationTask = createServerFn({ method: "POST" })
     const taskResultPayload = asRecord(task.result_payload);
     const providerTaskId = taskResultPayload.providerTaskId;
     if (!providerTaskId) {
+      const unconfirmed = isGenerationConfirmationOverdue(task.started_at);
       return {
         taskId: task.id as string,
-        status: "running" as const,
+        status: unconfirmed ? ("unconfirmed" as const) : ("running" as const),
         resultImageUrl: null as string | null,
-        errorMessage: null as string | null,
+        errorMessage: unconfirmed ? GENERATION_UNCONFIRMED_MESSAGE : null,
         resultPayload: task.result_payload ?? null,
       };
     }
@@ -1156,6 +1207,8 @@ export const pollGenerationTask = createServerFn({ method: "POST" })
           ...finalizeResult,
         };
       } catch (e) {
+        const completed = await readCompletedGenerationTask(db, userId, task.id);
+        if (completed) return completed;
         const message = safeGenerationFailure(e, "IMAGE_FINALIZATION_FAILED");
         await db.updateGenerationTaskLifecycle({
           taskId: task.id,
@@ -1959,10 +2012,16 @@ async function fetchWithRetry(
     ? (opts?.retries ?? 1)
     : 0;
   const backoffMs = opts?.backoffMs ?? 800;
+  const requestTimeoutMs = ["GET", "HEAD"].includes((init.method ?? "GET").toUpperCase())
+    ? 20_000
+    : 240_000;
   let lastErr: unknown = null;
   for (let attempt = 0; attempt <= retries; attempt++) {
     try {
-      const res = await fetch(url, init);
+      const res = await fetch(url, {
+        ...init,
+        signal: init.signal ?? AbortSignal.timeout(requestTimeoutMs),
+      });
       if ((res.status === 429 || res.status >= 500) && attempt < retries) {
         await new Promise((r) => setTimeout(r, backoffMs * (attempt + 1)));
         continue;
