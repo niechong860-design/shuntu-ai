@@ -231,6 +231,11 @@ export function Studio() {
     effectiveCurrentBatchTaskCount < 4 &&
     (generating || adminActiveTaskCount > 0);
   const activeQueueTask = unconfirmedTask ? null : getActiveQueueTask(adminTasks);
+  const canvasIssueTask =
+    unconfirmedTask ??
+    (!activeQueueTask
+      ? adminTasks.find((task) => task.errorCode === "GENERATION_TIMEOUT_CANCELED")
+      : undefined);
   const hasVisibleResult = !!generatedUrl && generatedUrlSource === "result";
   const shouldShowQueueLoadingOnCanvas = !!activeQueueTask && !hasVisibleResult;
   const queueProgress = activeQueueTask ? getQueueProgress(activeQueueTask) : null;
@@ -355,6 +360,7 @@ export function Studio() {
               deductionStatus?: string | null;
               deductionId?: string | null;
               errorMessage?: string | null;
+              errorCode?: string | null;
             }) => {
               const promptTitle = task.prompt?.trim().slice(0, 20);
               return {
@@ -368,6 +374,7 @@ export function Studio() {
                 resultImageUrl: task.resultImageUrl ?? null,
                 startedAt: task.startedAt ?? undefined,
                 errorMessage: task.errorMessage ?? null,
+                errorCode: task.errorCode ?? null,
               };
             },
           )
@@ -421,6 +428,7 @@ export function Studio() {
                   nextStatus === "unconfirmed"
                     ? GENERATION_UNCONFIRMED_MESSAGE
                     : (task.errorMessage ?? null),
+                errorCode: task.errorCode ?? item.errorCode ?? null,
               }
             : item,
         ),
@@ -676,7 +684,8 @@ export function Studio() {
           (task) =>
             task.status !== "waiting" &&
             task.status !== "submitting" &&
-            task.status !== "generating",
+            task.status !== "generating" &&
+            task.status !== "unconfirmed",
         ),
       );
       setAdminPreparingNextTask(false);
@@ -695,7 +704,7 @@ export function Studio() {
     try {
       const task = (await cancelTask({ data: { taskId } })) as { taskId: string; status: string };
       if (task.status === "canceled") {
-        setAdminTasks((tasks) => tasks.filter((item) => item.id !== task.taskId));
+        applyTaskResult({ taskId: task.taskId, status: "canceled" });
         toast.success("任务已取消");
       }
     } catch (error) {
@@ -890,11 +899,12 @@ export function Studio() {
             generatedUrl={generatedUrl}
             generatedResults={generatedResults}
             generationIssue={
-              unconfirmedTask
+              canvasIssueTask
                 ? {
-                    taskId: unconfirmedTask.id,
-                    message: GENERATION_UNCONFIRMED_MESSAGE,
-                    checking: checkingTaskIds.includes(unconfirmedTask.id),
+                    taskId: canvasIssueTask.id,
+                    message: canvasIssueTask.errorMessage ?? GENERATION_UNCONFIRMED_MESSAGE,
+                    checking: checkingTaskIds.includes(canvasIssueTask.id),
+                    canceled: canvasIssueTask.errorCode === "GENERATION_TIMEOUT_CANCELED",
                   }
                 : undefined
             }

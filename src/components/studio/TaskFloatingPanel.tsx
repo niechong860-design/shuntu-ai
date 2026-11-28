@@ -18,6 +18,7 @@ export type FloatingTask = {
   modelName?: string;
   inputParams?: Record<string, unknown>;
   errorMessage?: string | null;
+  errorCode?: string | null;
   resultImageUrl?: string | null;
   startedAt?: string;
 };
@@ -171,16 +172,17 @@ export function TaskFloatingPanel({
                         </div>
                         <div className={`text-[10px] ${meta.className}`}>{meta.label}</div>
                       </div>
-                      {task.status === "waiting" && onCancelTask && (
-                        <button
-                          type="button"
-                          disabled={starting || canceling}
-                          onClick={() => onCancelTask(task.id)}
-                          className="shrink-0 rounded-md border border-border/70 bg-white/[0.03] px-2 py-1 text-[10px] font-medium text-muted-foreground transition-colors hover:border-destructive/50 hover:text-destructive disabled:cursor-not-allowed disabled:opacity-60"
-                        >
-                          {canceling ? "取消中..." : "取消"}
-                        </button>
-                      )}
+                      {(task.status === "waiting" || task.status === "unconfirmed") &&
+                        onCancelTask && (
+                          <button
+                            type="button"
+                            disabled={starting || canceling}
+                            onClick={() => onCancelTask(task.id)}
+                            className="shrink-0 rounded-md border border-border/70 bg-white/[0.03] px-2 py-1 text-[10px] font-medium text-muted-foreground transition-colors hover:border-destructive/50 hover:text-destructive disabled:cursor-not-allowed disabled:opacity-60"
+                          >
+                            {canceling ? "取消中..." : "取消"}
+                          </button>
+                        )}
                     </div>
 
                     {task.status === "failed" && (

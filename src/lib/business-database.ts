@@ -327,6 +327,11 @@ export interface BusinessDatabase {
     now?: string;
   }): Promise<GenerationTask | null>;
   cancelUserQueuedGenerationTasks(input: { userId: string; now?: string }): Promise<number>;
+  cancelExpiredGenerationTask(input: {
+    taskId: string;
+    userId: string;
+    now?: string;
+  }): Promise<GenerationTask | null>;
   cancelQueuedGenerationTask(input: {
     taskId: string;
     userId: string;

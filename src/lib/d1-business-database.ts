@@ -43,6 +43,12 @@ import type {
   ReplicationOutboxEvent,
 } from "@/lib/d1-replication-outbox";
 import { buildReplicationOutboxStatement } from "@/lib/d1-replication-outbox";
+import {
+  GENERATION_CONFIRMATION_TIMEOUT_MS,
+  GENERATION_QUEUE_TIMEOUT_MS,
+  GENERATION_TIMEOUT_CANCELED_MESSAGE,
+  isGenerationTaskExpired,
+} from "@/lib/generation-task-status";
 
 type BoundValue = string | number | null;
 
@@ -383,6 +389,80 @@ export class D1BusinessDatabase implements BusinessDatabase {
     return canceled;
   }
 
+  async cancelExpiredGenerationTask(input: {
+    taskId: string;
+    userId: string;
+    now?: string;
+  }): Promise<GenerationTask | null> {
+    const existing = await this.first<RawRow>(
+      "SELECT * FROM generation_tasks WHERE id = ? AND user_id = ?",
+      input.taskId,
+      input.userId,
+    );
+    const now = input.now ?? nowIso();
+    if (!existing || !isGenerationTaskExpired(mapGenerationTask(existing), Date.parse(now)))
+      return null;
+    const inputParams = (jsonFromD1(existing.input_params) ?? {}) as Record<string, unknown>;
+    if (
+      inputParams.queueVersion !== "userQueue" &&
+      inputParams.shuntuTestScope !== "r82-real-user-20261028"
+    )
+      return null;
+    const next = {
+      ...existing,
+      status: "canceled",
+      error_code: "GENERATION_TIMEOUT_CANCELED",
+      error_message: GENERATION_TIMEOUT_CANCELED_MESSAGE,
+      completed_at: now,
+      updated_at: now,
+    };
+    const runningCutoff = new Date(
+      Date.parse(now) - GENERATION_CONFIRMATION_TIMEOUT_MS,
+    ).toISOString();
+    const queueCutoff = new Date(Date.parse(now) - GENERATION_QUEUE_TIMEOUT_MS).toISOString();
+    const results = await this.batchWithOutbox(
+      [
+        this.db
+          .prepare(
+            `UPDATE generation_tasks
+             SET status = 'canceled', error_code = ?, error_message = ?, completed_at = ?, updated_at = ?
+             WHERE id = ? AND user_id = ? AND updated_at IS ?
+               AND deduction_status = 'not_charged' AND deduction_id IS NULL
+               AND COALESCE(result_image_url, '') = ''
+               AND ((status = 'running' AND julianday(COALESCE(started_at, created_at)) <= julianday(?))
+                 OR (status = 'queued' AND julianday(created_at) <= julianday(?)))
+               AND NOT EXISTS (SELECT 1 FROM generation_history WHERE generation_task_id = generation_tasks.id)
+               AND NOT EXISTS (SELECT 1 FROM credit_usage_logs WHERE generation_task_id = generation_tasks.id)`,
+          )
+          .bind(
+            next.error_code,
+            next.error_message,
+            now,
+            now,
+            input.taskId,
+            input.userId,
+            bindValue(existing.updated_at),
+            runningCutoff,
+            queueCutoff,
+          ),
+      ],
+      [
+        {
+          ...rowStateEvent(
+            "generation_tasks",
+            input.taskId,
+            next,
+            `generation_tasks:${input.taskId}:timeout-cancel`,
+          ),
+          condition: { sql: "changes() = 1", values: [] },
+        },
+      ],
+    );
+    return Number((results[0] as D1RunResult | undefined)?.meta?.changes ?? 0) === 1
+      ? mapGenerationTask(next)
+      : null;
+  }
+
   async cancelQueuedGenerationTask(input: {
     taskId: string;
     userId: string;
@@ -435,6 +515,7 @@ export class D1BusinessDatabase implements BusinessDatabase {
   ): Promise<GenerationTask> {
     const existing = await this.getUserScopedTaskForUpdate(input.taskId, input.userId);
     if (!existing) throw new Error("generation task not found");
+    if (existing.raw.status === "canceled") return mapGenerationTask(existing.raw);
     const now = input.now ?? nowIso();
     const next = {
       ...existing.raw,
@@ -469,6 +550,7 @@ export class D1BusinessDatabase implements BusinessDatabase {
         WHERE id = ? ${input.userId ? "AND user_id = ?" : ""}
           AND deduction_status IS ? AND deduction_id IS ?
           AND charged_at IS ? AND refunded_at IS ?
+          AND status IS ? AND updated_at IS ?
       `,
           )
           .bind(
@@ -491,6 +573,8 @@ export class D1BusinessDatabase implements BusinessDatabase {
               bindValue(existing.raw.deduction_id),
               bindValue(existing.raw.charged_at),
               bindValue(existing.raw.refunded_at),
+              bindValue(existing.raw.status),
+              bindValue(existing.raw.updated_at),
             ]),
           ),
       ],

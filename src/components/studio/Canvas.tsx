@@ -227,7 +227,7 @@ type Props = {
   heroIndex?: number;
   generatedUrl?: string | null;
   generatedResults?: GeneratedImageResult[];
-  generationIssue?: { taskId: string; message: string; checking: boolean };
+  generationIssue?: { taskId: string; message: string; checking: boolean; canceled?: boolean };
   onCheckTask?: (taskId: string) => void;
   generatedImageDragToken?: string | null;
   currentHistoryId?: string | null;
@@ -621,19 +621,23 @@ export function Canvas({
         ) : generationIssue ? (
           <div className="flex h-full min-h-[62dvh] flex-col items-center justify-center gap-4 px-8 text-center">
             <Clock className="h-9 w-9 text-amber-300" />
-            <h2 className="text-lg font-semibold">生成结果待确认</h2>
+            <h2 className="text-lg font-semibold">
+              {generationIssue.canceled ? "任务超时已取消" : "生成结果待确认"}
+            </h2>
             <p className="max-w-md text-sm leading-relaxed text-muted-foreground">
               {generationIssue.message}
             </p>
             <div className="flex gap-3">
-              <button
-                type="button"
-                disabled={generationIssue.checking}
-                onClick={() => onCheckTask?.(generationIssue.taskId)}
-                className="rounded-lg bg-primary px-4 py-2 text-sm text-primary-foreground disabled:opacity-60"
-              >
-                {generationIssue.checking ? "查询中…" : "查询结果"}
-              </button>
+              {!generationIssue.canceled && (
+                <button
+                  type="button"
+                  disabled={generationIssue.checking}
+                  onClick={() => onCheckTask?.(generationIssue.taskId)}
+                  className="rounded-lg bg-primary px-4 py-2 text-sm text-primary-foreground disabled:opacity-60"
+                >
+                  {generationIssue.checking ? "查询中…" : "查询结果"}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => onHistoryOpenChange(true)}

@@ -40,6 +40,7 @@ import {
   GENERATION_UNCONFIRMED_MESSAGE,
   isGenerationConfirmationOverdue,
   isGenerationSubmissionUnconfirmed,
+  isGenerationTaskExpired,
 } from "@/lib/generation-task-status";
 import type {
   AdminConfigDatabase,
@@ -717,6 +718,7 @@ export const getMyGenerationTasks = createServerFn({ method: "POST" })
   .handler(async ({ context }) => {
     const { userId } = context;
     const db = getBusinessDb(context);
+    await cancelExpiredUserGenerationTasks(db, userId);
     const rows = await db.listUserGenerationTasks({
       userId,
       statuses: ["queued", "running"],
@@ -769,6 +771,7 @@ export const createGenerationTask = createServerFn({ method: "POST" })
     requireProductionConnectedGeneration(context);
     const { userId } = context;
     const db = getBusinessDb(context);
+    await cancelExpiredUserGenerationTasks(db, userId);
 
     const activeTaskRows = await db.listUserGenerationTasks({
       userId,
@@ -837,10 +840,15 @@ export const cancelGenerationTask = createServerFn({ method: "POST" })
   .handler(async ({ context, data }) => {
     const { userId } = context;
     const db = getBusinessDb(context);
-    const task = await db.cancelQueuedGenerationTask({
-      taskId: data.taskId,
-      userId,
-    });
+    const task =
+      (await db.cancelExpiredGenerationTask({
+        taskId: data.taskId,
+        userId,
+      })) ??
+      (await db.cancelQueuedGenerationTask({
+        taskId: data.taskId,
+        userId,
+      }));
     if (!task) throw new Error("任务已开始、已完成、已取消，或不属于当前任务。");
 
     return {
@@ -848,6 +856,15 @@ export const cancelGenerationTask = createServerFn({ method: "POST" })
       status: "canceled" as const,
     };
   });
+
+async function cancelExpiredUserGenerationTasks(db: BusinessDatabase, userId: string) {
+  const tasks = await db.listUserGenerationTasks({ userId, statuses: ["queued", "running"] });
+  for (const task of tasks) {
+    if (isCurrentGenerationTestTask(task) && isGenerationTaskExpired(task)) {
+      await db.cancelExpiredGenerationTask({ taskId: task.id, userId });
+    }
+  }
+}
 
 type AdminPreviewFinalizeResult = {
   deductionStatus: string | null;
@@ -935,6 +952,7 @@ export const startGenerationTask = createServerFn({ method: "POST" })
     const { userId } = context;
     const db = getBusinessDb(context);
     const cloudflareEnv = getCloudflareEnvFromServerContext(context);
+    await cancelExpiredUserGenerationTasks(db, userId);
 
     const runningCount = await db.countUserGenerationTasks({
       userId,
@@ -1097,12 +1115,17 @@ export const pollGenerationTask = createServerFn({ method: "POST" })
     const db = getBusinessDb(context);
     const cloudflareEnv = getCloudflareEnvFromServerContext(context);
 
-    const task = await db.getUserGenerationTask({
+    let task = await db.getUserGenerationTask({
       taskId: data.taskId,
       userId,
     });
     if (!task) throw new Error("任务不存在，或不属于当前任务。");
     if (!isCurrentGenerationTestTask(task)) throw new Error("本测试入口不处理历史任务。");
+    if (isGenerationTaskExpired(task)) {
+      await db.cancelExpiredGenerationTask({ taskId: task.id, userId });
+      task = await db.getUserGenerationTask({ taskId: task.id, userId });
+      if (!task) throw new Error("任务不存在，或不属于当前任务。");
+    }
     if (task.status !== "running") {
       const finalized =
         task.status === "succeeded" && task.deduction_status === "charged" && !!task.deduction_id;
@@ -1152,6 +1175,7 @@ export const pollGenerationTask = createServerFn({ method: "POST" })
           : task.status === "succeeded"
             ? "Task completed without charged deduction or history"
             : ((task.error_message ?? null) as string | null),
+        errorCode: (task.error_code ?? null) as string | null,
         resultPayload: task.result_payload ?? null,
         deductionStatus: (task.deduction_status ?? null) as string | null,
         historyId: (task.deduction_id ?? null) as string | null,
